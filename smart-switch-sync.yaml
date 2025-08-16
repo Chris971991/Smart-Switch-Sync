@@ -1,0 +1,169 @@
+blueprint:
+  name: Advanced Synchronized Light Switches
+  description: >
+    Advanced synchronization for multiple light switches with support for
+    dimmers, individual switch toggling, and state-based conditions.
+    Perfect for complex multi-way switching scenarios.
+  domain: automation
+  input:
+    switches:
+      name: Light Switches to Synchronize
+      description: >
+        Select all the light switch entities you want to synchronize.
+        Supports both switches and lights (including dimmers).
+        Minimum 2 entities required.
+      selector:
+        entity:
+          multiple: true
+          domain:
+            - switch
+            - light
+    
+    sync_brightness:
+      name: Synchronize Brightness
+      description: >
+        For dimmable lights, also synchronize the brightness level.
+        Only applies to entities in the 'light' domain.
+      default: false
+      selector:
+        boolean:
+    
+    sync_delay:
+      name: Loop Prevention Delay (Advanced)
+      description: >
+        Technical safeguard to prevent feedback loops and flickering.
+        Default 50ms is imperceptible but prevents issues. Only increase
+        if you experience flickering. Set to 0 for absolute fastest response,
+        but may cause loops with some switches.
+      default: 50
+      selector:
+        number:
+          min: 0
+          max: 1000
+          unit_of_measurement: "ms"
+          mode: slider
+          step: 10
+    
+    only_physical:
+      name: Only Sync Physical Switches
+      description: >
+        Only synchronize when triggered by physical switch presses,
+        not from UI/automations. Requires your devices to report
+        user context properly.
+      default: false
+      selector:
+        boolean:
+    
+    enabled_condition:
+      name: Enable Condition (Optional)
+      description: >
+        Optional condition to control when synchronization is active.
+        Examples: Only during certain hours, when someone is home,
+        or when a helper toggle is on.
+      default: []
+      selector:
+        condition:
+    
+    excluded_switches:
+      name: Temporarily Exclude Switches (Optional)
+      description: >
+        Input boolean helpers to temporarily exclude specific switches.
+        When the helper is ON, that switch won't sync with others.
+        Useful for maintenance or special scenarios.
+      default: []
+      selector:
+        entity:
+          multiple: true
+          domain: input_boolean
+
+mode: single
+max_exceeded: silent
+
+trigger:
+  - platform: state
+    entity_id: !input switches
+    to:
+      - "on"
+      - "off"
+
+condition:
+  # Check if state actually changed (not just attributes)
+  - condition: template
+    value_template: "{{ trigger.to_state.state != trigger.from_state.state }}"
+  
+  # Check if only physical switches should trigger
+  - condition: template
+    value_template: >
+      {% set physical_only = only_physical %}
+      {% if not physical_only %}
+        true
+      {% else %}
+        {{ trigger.to_state.context.user_id == none and 
+           trigger.to_state.context.parent_id == none }}
+      {% endif %}
+  
+  # Apply user-defined conditions
+  - condition: !input enabled_condition
+
+action:
+  # Optional delay to prevent loops
+  - delay:
+      milliseconds: !input sync_delay
+  
+  # Synchronize all other switches/lights
+  - repeat:
+      for_each: >
+        {% set all_switches = switches %}
+        {% set triggered = trigger.entity_id %}
+        {% set excluded = excluded_switches %}
+        {% set targets = all_switches | reject('eq', triggered) | list %}
+        {% if excluded %}
+          {% set targets = targets | reject('in', states | selectattr('entity_id', 'in', excluded) | selectattr('state', 'eq', 'on') | map(attribute='attributes.entity_id') | list | default([])) %}
+        {% endif %}
+        {{ targets }}
+      sequence:
+        - choose:
+            # Handle light domain entities
+            - conditions:
+                - condition: template
+                  value_template: "{{ repeat.item.startswith('light.') }}"
+              sequence:
+                - choose:
+                    # Turn on with brightness sync if enabled
+                    - conditions:
+                        - condition: template
+                          value_template: "{{ trigger.to_state.state == 'on' }}"
+                      sequence:
+                        - service: light.turn_on
+                          target:
+                            entity_id: "{{ repeat.item }}"
+                          data: >
+                            {% set sync_bright = sync_brightness %}
+                            {% if sync_bright and state_attr(trigger.entity_id, 'brightness') %}
+                              {{ {'brightness': state_attr(trigger.entity_id, 'brightness')} }}
+                            {% else %}
+                              {}
+                            {% endif %}
+                    # Turn off
+                    - conditions:
+                        - condition: template
+                          value_template: "{{ trigger.to_state.state == 'off' }}"
+                      sequence:
+                        - service: light.turn_off
+                          target:
+                            entity_id: "{{ repeat.item }}"
+            
+            # Handle switch domain entities
+            - conditions:
+                - condition: template
+                  value_template: "{{ repeat.item.startswith('switch.') }}"
+              sequence:
+                - service: "switch.turn_{{ trigger.to_state.state }}"
+                  target:
+                    entity_id: "{{ repeat.item }}"
+
+variables:
+  switches: !input switches
+  sync_brightness: !input sync_brightness
+  only_physical: !input only_physical
+  excluded_switches: !input excluded_switches
